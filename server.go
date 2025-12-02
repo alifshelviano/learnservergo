@@ -1,75 +1,105 @@
-// Copyright 2023 The Go Authors. All rights reserved.
-// Use of this source code is governed by a BSD-style
-// license that can be found in the LICENSE file.
 
-// Hello is a simple hello, world demonstration web server.
-//
-// It serves version information on /version and answers
-// any other request like /name by saying "Hello, name!".
-//
-// See golang.org/x/example/outyet for a more sophisticated server.
 package main
 
 import (
-	"flag"
+	"encoding/json"
 	"fmt"
-	"html"
 	"log"
 	"net/http"
-	"os"
-	"runtime/debug"
-	"strings"
+	"strconv"
+	"sync"
 )
 
-func usage() {
-	fmt.Fprintf(os.Stderr, "usage: helloserver [options]\n")
-	flag.PrintDefaults()
-	os.Exit(2)
+// Order represents a single laundry order
+type Order struct {
+	ID     int    `json:"id"`
+	Item   string `json:"item"`
+	Status string `json:"status"` // e.g., "pending", "in_progress", "completed"
 }
 
 var (
-	greeting = flag.String("g", "Hello", "Greet with `greeting`")
-	addr     = flag.String("addr", "localhost:8080", "address to serve")
+	orders  = make(map[int]Order)
+	nextID  = 1
+	ordersMutex = &sync.Mutex{}
 )
 
 func main() {
-	// Parse flags.
-	flag.Usage = usage
-	flag.Parse()
-
-	// Parse and validate arguments (none).
-	args := flag.Args()
-	if len(args) != 0 {
-		usage()
-	}
-
-	// Register handlers.
-	// All requests not otherwise mapped with go to greet.
-	// /version is mapped specifically to version.
-	http.HandleFunc("/", greet)
-	http.HandleFunc("/version", version)
-
-	log.Printf("serving http://%s\n", *addr)
-	log.Fatal(http.ListenAndServe(*addr, nil))
+	http.HandleFunc("/orders", ordersHandler)
+	http.HandleFunc("/orders/", orderHandler)
+	fmt.Println("Washing Shop server listening on port 8080")
+	log.Fatal(http.ListenAndServe(":8080", nil))
 }
 
-func version(w http.ResponseWriter, r *http.Request) {
-	info, ok := debug.ReadBuildInfo()
-	if !ok {
-		http.Error(w, "no build information available", 500)
+func ordersHandler(w http.ResponseWriter, r *http.Request) {
+	ordersMutex.Lock()
+	defer ordersMutex.Unlock()
+
+	switch r.Method {
+	case "GET":
+		// List all orders
+		var orderList []Order
+		for _, order := range orders {
+			orderList = append(orderList, order)
+		}
+		json.NewEncoder(w).Encode(orderList)
+
+	case "POST":
+		// Create a new order
+		var order Order
+		if err := json.NewDecoder(r.Body).Decode(&order); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		order.ID = nextID
+		nextID++
+		order.Status = "pending"
+		orders[order.ID] = order
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(order)
+
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
+}
+
+func orderHandler(w http.ResponseWriter, r *http.Request) {
+	ordersMutex.Lock()
+	defer ordersMutex.Unlock()
+
+	id, err := strconv.Atoi(r.URL.Path[len("/orders/"):])
+	if err != nil {
+		http.Error(w, "Invalid order ID", http.StatusBadRequest)
 		return
 	}
 
-	fmt.Fprintf(w, "<!DOCTYPE html>\n<pre>\n")
-	fmt.Fprintf(w, "%s\n", html.EscapeString(info.String()))
-}
-
-func greet(w http.ResponseWriter, r *http.Request) {
-	name := strings.Trim(r.URL.Path, "/")
-	if name == "" {
-		name = "Gopher"
+	order, ok := orders[id]
+	if !ok {
+		http.Error(w, "Order not found", http.StatusNotFound)
+		return
 	}
 
-	fmt.Fprintf(w, "<!DOCTYPE html>\n")
-	fmt.Fprintf(w, "%s, %s!\n", *greeting, html.EscapeString(name))
+	switch r.Method {
+	case "GET":
+		// Get a single order
+		json.NewEncoder(w).Encode(order)
+
+	case "PUT":
+		// Update an order's status
+		var updatedOrder Order
+		if err := json.NewDecoder(r.Body).Decode(&updatedOrder); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		order.Status = updatedOrder.Status
+		orders[id] = order
+		json.NewEncoder(w).Encode(order)
+
+	case "DELETE":
+		// Delete an order
+		delete(orders, id)
+		w.WriteHeader(http.StatusNoContent)
+
+	default:
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+	}
 }
